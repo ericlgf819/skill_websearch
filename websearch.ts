@@ -1,370 +1,218 @@
-#!/usr/bin/env node
-
-/**
- * websearch.ts — Baidu search tool for LLM agent use (SOAP API).
- *
- * Usage:
- *   BAIDU_API_KEY=your_key npx tsx websearch.ts --query "typescript generics tutorial"
- *   BAIDU_API_KEY=your_key npx tsx websearch.ts --query "news" --max-results 5
- *   npx tsx websearch.ts --help
- *
- * Output (stdout):
- *   {
- *     "results": [
- *       { "title": "...", "url": "...", "snippet": "..." },
- *       ...
- *     ]
- *   }
- *
- * On error:
- *   { "error": "message" }
- *
- * Environment:
- *   - Node.js >= 20
- *   - BAIDU_API_KEY environment variable must be set
- *   - Requires: npm install soap
- */
-
-import { createClientAsync, type Client } from "soap";
+#!/usr/bin/env -S npx tsx
+import * as cheerio from 'cheerio';
+import type { CheerioAPI } from 'cheerio';
+import type { Element } from 'domhandler';
+import { fileURLToPath } from 'url';
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-/** Input parameters for a search query. */
-export interface SearchQuery {
-  /** The search terms. */
-  query: string;
-  /** Maximum number of results to return (1-50). Default 10. */
-  maxResults?: number;
-  /** Request timeout in milliseconds. Default 8000. */
-  timeout?: number;
-  /** Number of retry attempts on failure. Default 2. */
-  retries?: number;
-}
-
-/** A single search result entry. */
-export interface SearchResult {
+export type SearchResult = Readonly<{
   title: string;
+  summary: string;
   url: string;
-  snippet: string;
-}
+}>;
 
-/** Successful response from search(). */
-export interface SearchSuccess {
-  results: SearchResult[];
-}
+type Command = 'search' | 'fetch' | 'help';
 
-/** Error response from search(). */
-export interface SearchError {
-  error: string;
-}
-
-/** Discriminated union for search outcome. */
-export type SearchResponse = SearchSuccess | SearchError;
+export type ParsedArgs = Readonly<
+  | { command: 'search'; query: string; json: boolean }
+  | { command: 'fetch'; url: string; json: boolean }
+  | { command: 'help' }
+>;
 
 // ---------------------------------------------------------------------------
-// Defaults
+// Help Text
 // ---------------------------------------------------------------------------
 
-const DEFAULTS = {
-  maxResults: 10,
-  timeout: 8_000,
-  retries: 2,
-} as const;
+const HELP_TEXT = `
+Usage: websearch.ts <command> [options]
 
-/** Baidu SOAP search WSDL endpoint. */
-const BAIDU_SOAP_WSDL = "https://api.baidu.com/soap/search?wsdl";
+Commands:
+  search <query>  Search Baidu and display results
+  fetch <url>      Fetch a URL and print its cleaned text
+
+Options:
+  --json          Output results as JSON
+  -h, --help      Show this help text
+
+Examples:
+  npx tsx websearch.ts search "TypeScript best practices"
+  npx tsx websearch.ts fetch https://example.com --json
+`.trim();
 
 // ---------------------------------------------------------------------------
-// Core search function
+// Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Perform a web search via Baidu SOAP API and return structured results.
- *
- * @param q - Search parameters.
- * @returns A `SearchSuccess` with results or `SearchError` with an error message.
- */
-export async function search(q: SearchQuery): Promise<SearchResponse> {
-  const maxResults = Math.min(Math.max(1, q.maxResults ?? DEFAULTS.maxResults), 50);
-  const timeout = Math.max(1_000, q.timeout ?? DEFAULTS.timeout);
-  const retries = Math.max(0, q.retries ?? DEFAULTS.retries);
+const BAIDU_SEARCH_URL = 'https://www.baidu.com/s';
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
-  const apiKey = process.env.BAIDU_API_KEY;
-  if (!apiKey) {
-    return { error: "BAIDU_API_KEY environment variable is not set" };
+async function fetchText(url: string): Promise<string> {
+  const response = await fetch(url, {
+    headers: { 'User-Agent': USER_AGENT },
+    redirect: 'follow',
+  });
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}: ${response.statusText} for ${url}`);
   }
 
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  return response.text();
+}
+
+function extractRealUrl(element: Element, $: CheerioAPI): string {
+  const mu = $(element).attr('mu');
+  if (mu) return mu.trim();
+
+  const href = $(element).attr('href');
+  if (!href) return '';
+
+  if (href.includes('baidu.com/link')) {
     try {
-      const client = await buildSoapClient(timeout);
-      const result = await callBaiduSearch(client, apiKey, q.query, maxResults, timeout);
-      const results = parseResults(result, maxResults);
-
-      if (results.length === 0) {
-        if (attempt < retries) {
-          await delay(1_000 * (attempt + 1));
-          continue;
-        }
-        return { results: [] };
-      }
-
-      return { results };
-    } catch (err: unknown) {
-      const isLastAttempt = attempt >= retries;
-      if (isLastAttempt) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { error: `Search failed after ${retries + 1} attempt(s): ${message}` };
-      }
-      await delay(1_000 * Math.pow(2, attempt));
+      const parsed = new URL(href);
+      const target = parsed.searchParams.get('url');
+      if (target) return target;
+    } catch {
+      // ignore parse errors
     }
   }
 
-  return { error: "Unknown search failure" };
+  return href.trim();
+}
+
+function extractTextFromHtml(html: string): string {
+  const $ = cheerio.load(html);
+  $('script, style, noscript, iframe, svg, head, link, meta').remove();
+  const bodyText = $('body').text();
+  return bodyText.replace(/\s+/g, ' ').trim();
 }
 
 // ---------------------------------------------------------------------------
-// SOAP client setup
+// CLI argument parsing (exported for testing)
 // ---------------------------------------------------------------------------
 
-/**
- * Create and configure a SOAP client for Baidu search.
- */
-async function buildSoapClient(_timeout: number): Promise<Client> {
-  // The soap library's createClientAsync does not natively support a timeout
-  // option on IOptions. We rely on the caller (search()) to handle timeouts
-  // via AbortSignal or Promise.race around the entire operation.
-  const client = await createClientAsync(BAIDU_SOAP_WSDL, {});
-  return client;
-}
+export function parseArgs(rawArgs: string[]): ParsedArgs {
+  const args = rawArgs.filter(Boolean);
+  const jsonFlag = args.includes('--json');
 
-// ---------------------------------------------------------------------------
-// Baidu SOAP API call
-// ---------------------------------------------------------------------------
-
-/**
- * Call Baidu's SOAP search endpoint.
- *
- * Uses optional chaining for the dynamic method call since the `Client` class
- * has an index signature (`[method: string]: any`) allowing arbitrary method names.
- */
-async function callBaiduSearch(
-  client: Client,
-  apiKey: string,
-  query: string,
-  maxResults: number,
-  timeout: number,
-): Promise<unknown> {
-  const args = { apiKey, query, maxResults };
-  const searchMethod = client.SearchAsync as
-    | ((args: Record<string, unknown>) => Promise<[unknown]>)
-    | undefined;
-  if (!searchMethod) {
-    throw new Error("SOAP client does not expose SearchAsync method — check WSDL");
+  if (args.includes('--help') || args.includes('-h') || args.length === 0) {
+    return { command: 'help' };
   }
 
-  // Implement timeout via AbortSignal (Node 20+).
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeout);
+  const [command, ...rest] = args.filter(arg => arg !== '--json');
 
-  try {
-    const [result] = await searchMethod(args);
-    return result;
-  } finally {
-    clearTimeout(timer);
+  if (command === 'search') {
+    const query = rest.join(' ').trim();
+    if (!query) {
+      throw new Error('Search command requires a query string.');
+    }
+    return { command: 'search', query, json: jsonFlag };
   }
+
+  if (command === 'fetch') {
+    const url = rest[0];
+    if (!url) {
+      throw new Error('Fetch command requires a URL.');
+    }
+    return { command: 'fetch', url, json: jsonFlag };
+  }
+
+  throw new Error(`Unknown command: ${command}. Use --help to see usage.`);
 }
 
 // ---------------------------------------------------------------------------
-// Result parsing
+// Public API
 // ---------------------------------------------------------------------------
 
-/**
- * Parse the SOAP response into SearchResult[].
- *
- * Baidu's SOAP response typically returns an object with a `results` or `item`
- * array, each containing `title`, `url`, and `snippet` fields.
- */
-export function parseResults(raw: unknown, maxResults: number): SearchResult[] {
+export async function search(query: string): Promise<SearchResult[]> {
+  const searchUrl = `${BAIDU_SEARCH_URL}?wd=${encodeURIComponent(query)}`;
+  const html = await fetchText(searchUrl);
+  const $ = cheerio.load(html);
   const results: SearchResult[] = [];
 
-  if (!raw || typeof raw !== "object") {
-    return results;
-  }
+  $('.result').each((_index, element) => {
+    const $el = $(element);
+    const titleElement = $el.find('h3 a').first();
+    if (titleElement.length === 0) return;
 
-  const data = raw as Record<string, unknown>;
-  const items = extractItems(data);
+    const title = titleElement.text().trim();
+    const url = extractRealUrl(titleElement[0], $);
+    const summary =
+      $el.find('.c-abstract').first().text().trim() ||
+      $el.find('.content-right_8Zs40').text().trim() ||
+      $el.find('.c-span-last').text().trim() ||
+      $el.find('.c-row').text().trim() ||
+      '';
 
-  if (!Array.isArray(items)) {
-    return results;
-  }
-
-  for (let i = 0; i < Math.min(items.length, maxResults); i++) {
-    const item = items[i];
-    if (!item || typeof item !== "object") continue;
-
-    const entry = item as Record<string, unknown>;
-    const title = String(entry.title ?? entry.Title ?? "");
-    const url = String(entry.url ?? entry.Url ?? entry.link ?? entry.Link ?? "");
-    const snippet = String(entry.snippet ?? entry.Snippet ?? entry.abstract ?? entry.Abstract ?? "");
-
-    if (title || url) {
-      results.push({ title, url, snippet });
+    if (title && url) {
+      results.push({ title, summary, url });
     }
+  });
+
+  if (results.length === 0) {
+    throw new Error('No search results found. The page may be blocked or the DOM has changed.');
   }
 
   return results;
 }
 
-/**
- * Extract the items array from varying Baidu SOAP response shapes.
- */
-function extractItems(data: Record<string, unknown>): unknown[] {
-  for (const key of ["items", "item", "results", "result"] as const) {
-    const val = data[key];
-    if (Array.isArray(val)) return val;
-    if (val && typeof val === "object") {
-      const nested = (val as Record<string, unknown>)[key === "items" ? "item" : "items"];
-      if (Array.isArray(nested)) return nested;
-    }
-  }
-  return [];
+export async function fetchPageContent(url: string): Promise<string> {
+  const html = await fetchText(url);
+  return extractTextFromHtml(html);
 }
 
 // ---------------------------------------------------------------------------
-// Help text
+// CLI execution
 // ---------------------------------------------------------------------------
 
-export const HELP_TEXT = `
-websearch.ts — Baidu web search tool for LLM agent use
+async function runCli(): Promise<void> {
+  const rawArgs = process.argv.slice(2);
+  let parsed: ParsedArgs;
 
-USAGE
-  npx tsx websearch.ts --query <search terms> [options]
-  npx tsx websearch.ts --help
-
-OPTIONS
-  --query <text>        Search query (required)
-  --max-results <num>   Maximum results to return (1-50, default: 10)
-  --timeout <ms>        Request timeout in milliseconds (default: 8000)
-  --retries <num>       Number of retry attempts on failure (default: 2)
-  --help                Show this help message
-
-ENVIRONMENT
-  BAIDU_API_KEY         Your Baidu search API key (required)
-
-EXAMPLES
-  npx tsx websearch.ts --query "typescript generics"
-  npx tsx websearch.ts --query "latest AI news" --max-results 5
-  npx tsx websearch.ts --help
-`.trim();
-
-// ---------------------------------------------------------------------------
-// Utility
-// ---------------------------------------------------------------------------
-
-/** Promise-based delay. */
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// ---------------------------------------------------------------------------
-// CLI entrypoint
-// ---------------------------------------------------------------------------
-
-/** Print help text and exit. */
-function showHelp(): never {
-  process.stdout.write(HELP_TEXT + "\n");
-  process.exit(0);
-}
-
-/** Parse CLI arguments into a SearchQuery or handle --help. */
-export function parseArgs(
-  argv: readonly string[],
-): SearchQuery | { error: string } | { help: true } {
-  const args = argv.slice(2);
-
-  if (args.includes("--help") || args.includes("-h")) {
-    return { help: true };
-  }
-
-  const queryIndex = args.indexOf("--query");
-  if (queryIndex === -1 || queryIndex + 1 >= args.length) {
-    return {
-      error:
-        "Missing required argument: --query <search terms>. Use --help for usage information.",
-    };
-  }
-
-  const query = args[queryIndex + 1] as string;
-
-  let maxResults: number | undefined;
-  const maxIndex = args.indexOf("--max-results");
-  if (maxIndex !== -1 && maxIndex + 1 < args.length) {
-    maxResults = parseInt(args[maxIndex + 1] as string, 10);
-    if (isNaN(maxResults) || maxResults < 1) {
-      return { error: "Invalid --max-results: must be a positive integer" };
-    }
-  }
-
-  let timeout: number | undefined;
-  const timeoutIndex = args.indexOf("--timeout");
-  if (timeoutIndex !== -1 && timeoutIndex + 1 < args.length) {
-    timeout = parseInt(args[timeoutIndex + 1] as string, 10);
-    if (isNaN(timeout) || timeout < 1000) {
-      return { error: "Invalid --timeout: must be >= 1000" };
-    }
-  }
-
-  let retries: number | undefined;
-  const retriesIndex = args.indexOf("--retries");
-  if (retriesIndex !== -1 && retriesIndex + 1 < args.length) {
-    retries = parseInt(args[retriesIndex + 1] as string, 10);
-    if (isNaN(retries) || retries < 0) {
-      return { error: "Invalid --retries: must be >= 0" };
-    }
-  }
-
-  return { query, maxResults, timeout, retries };
-}
-
-/** Main CLI entrypoint. */
-async function main(): Promise<void> {
-  const parsed = parseArgs(process.argv);
-
-  if ("help" in parsed) {
-    showHelp();
-  }
-
-  if ("error" in parsed) {
-    console.error(parsed.error);
+  try {
+    parsed = parseArgs(rawArgs);
+  } catch (err) {
+    console.error(`Error: ${(err as Error).message}`);
     process.exit(1);
   }
 
-  const sq: SearchQuery = {
-    query: parsed.query,
-    maxResults: parsed.maxResults,
-    timeout: parsed.timeout,
-    retries: parsed.retries,
-  };
-  const response = await search(sq);
-
-  if ("error" in response) {
-    console.error(response.error);
-    process.exit(1);
+  if (parsed.command === 'help') {
+    console.log(HELP_TEXT);
+    return;
   }
 
-  process.stdout.write(JSON.stringify(response, null, 2) + "\n");
-}
-
-// Only run main() when executed directly (not imported as a module)
-const isDirectRun = process.argv[1]?.includes("websearch");
-
-if (isDirectRun) {
-  main().catch((err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error("Unhandled error:", message);
+  try {
+    if (parsed.command === 'search') {
+      const results = await search(parsed.query);
+      if (parsed.json) {
+        console.log(JSON.stringify(results, null, 2));
+      } else {
+        for (let i = 0; i < results.length; i++) {
+          const r = results[i];
+          console.log(`[${i + 1}] ${r.title}`);
+          console.log(`    ${r.summary}`);
+          console.log(`    ${r.url}\n`);
+        }
+      }
+    } else if (parsed.command === 'fetch') {
+      const text = await fetchPageContent(parsed.url);
+      if (parsed.json) {
+        console.log(JSON.stringify({ content: text }));
+      } else {
+        console.log(text);
+      }
+    }
+  } catch (err) {
+    console.error(`Error: ${(err as Error).message}`);
     process.exit(1);
-  });
+  }
 }
 
+// Entry point guard
+const currentFile = fileURLToPath(import.meta.url);
+if (process.argv[1] && fileURLToPath(`file://${process.argv[1]}`) === currentFile) {
+  void runCli();
+}

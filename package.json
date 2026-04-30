@@ -1,23 +1,23 @@
 {
-  "name": "myskill",
+  "name": "websearch",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "scripts": {
-    "test": "vitest run",
-    "test:watch": "vitest"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "description": "A zero-dependency, typed search utility that uses Baidu to find results and fetches plain, human-readable text from any URL. No API key required.",
   "type": "module",
-  "devDependencies": {
-    "@types/node": "^25.6.0",
-    "tsx": "^4.21.0",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.5"
+  "scripts": {
+    "start": "tsx websearch.ts",
+    "build": "tsc",
+    "test": "vitest run",
+    "lint": "tsc --noEmit"
   },
+  "keywords": ["baidu", "search", "scraper", "typescript", "cli"],
+  "license": "MIT",
   "dependencies": {
-    "soap": "^1.9.1"
+    "cheerio": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/cheerio": "^0.22.35",
+    "typescript": "^5.5.0",
+    "tsx": "^4.19.0",
+    "vitest": "^2.0.0"
   }
 }
