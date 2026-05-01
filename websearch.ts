@@ -1,7 +1,7 @@
 #!/usr/bin/env -S npx tsx
 import * as cheerio from 'cheerio';
-import type { CheerioAPI } from 'cheerio';
 import type { Element } from 'domhandler';
+import type { CheerioAPI } from 'cheerio';
 import { fileURLToPath } from 'url';
 
 // ---------------------------------------------------------------------------
@@ -30,7 +30,7 @@ const HELP_TEXT = `
 Usage: websearch.ts <command> [options]
 
 Commands:
-  search <query>  Search Baidu and display results
+  search <query>  Search Bing (cn.bing.com) and display results
   fetch <url>      Fetch a URL and print its cleaned text
 
 Options:
@@ -43,12 +43,17 @@ Examples:
 `.trim();
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Constants
 // ---------------------------------------------------------------------------
 
-const BAIDU_SEARCH_URL = 'https://www.baidu.com/s';
+const BING_SEARCH_URL = 'https://cn.bing.com/search';
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
+const BING_BASE_URL = 'https://cn.bing.com';
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 async function fetchText(url: string): Promise<string> {
   const response = await fetch(url, {
@@ -63,26 +68,9 @@ async function fetchText(url: string): Promise<string> {
   return response.text();
 }
 
-function extractRealUrl(element: Element, $: CheerioAPI): string {
-  const mu = $(element).attr('mu');
-  if (mu) return mu.trim();
-
-  const href = $(element).attr('href');
-  if (!href) return '';
-
-  if (href.includes('baidu.com/link')) {
-    try {
-      const parsed = new URL(href);
-      const target = parsed.searchParams.get('url');
-      if (target) return target;
-    } catch {
-      // ignore parse errors
-    }
-  }
-
-  return href.trim();
-}
-
+/**
+ * Cleans HTML by removing all non-content tags and normalizing whitespace.
+ */
 function extractTextFromHtml(html: string): string {
   const $ = cheerio.load(html);
   $('script, style, noscript, iframe, svg, head, link, meta').remove();
@@ -90,8 +78,19 @@ function extractTextFromHtml(html: string): string {
   return bodyText.replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Resolves a potentially relative URL to an absolute URL using the base.
+ */
+function toAbsoluteUrl(href: string, base: string): string {
+  try {
+    return new URL(href, base).href;
+  } catch {
+    return href;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// CLI argument parsing (exported for testing)
+// CLI argument parsing
 // ---------------------------------------------------------------------------
 
 export function parseArgs(rawArgs: string[]): ParsedArgs {
@@ -127,25 +126,45 @@ export function parseArgs(rawArgs: string[]): ParsedArgs {
 // Public API
 // ---------------------------------------------------------------------------
 
+/**
+ * Searches cn.bing.com and returns structured results (title, summary, url).
+ */
 export async function search(query: string): Promise<SearchResult[]> {
-  const searchUrl = `${BAIDU_SEARCH_URL}?wd=${encodeURIComponent(query)}`;
+  const searchUrl = `${BING_SEARCH_URL}?q=${encodeURIComponent(query)}`;
   const html = await fetchText(searchUrl);
   const $ = cheerio.load(html);
   const results: SearchResult[] = [];
 
-  $('.result').each((_index, element) => {
+  // Bing results are typically within <li class="b_algo">
+  $('li.b_algo').each((_index, element) => {
     const $el = $(element);
-    const titleElement = $el.find('h3 a').first();
-    if (titleElement.length === 0) return;
+    const titleEl = $el.find('h2 a').first();
+    if (titleEl.length === 0) return;
 
-    const title = titleElement.text().trim();
-    const url = extractRealUrl(titleElement[0], $);
-    const summary =
-      $el.find('.c-abstract').first().text().trim() ||
-      $el.find('.content-right_8Zs40').text().trim() ||
-      $el.find('.c-span-last').text().trim() ||
-      $el.find('.c-row').text().trim() ||
-      '';
+    const title = titleEl.text().trim();
+    const rawHref = (titleEl.attr('href') ?? '').trim();
+    if (!rawHref) return;
+    const url = toAbsoluteUrl(rawHref, BING_BASE_URL);
+
+    // Summary: try multiple possible containers
+    let summary = '';
+    const summarySelectors = [
+      '.b_caption p',
+      '.b_lineclamp2',
+      '.b_algoSlug',
+      '.b_caption .b_attribution + p',
+    ];
+
+    for (const sel of summarySelectors) {
+      const el = $el.find(sel).first();
+      if (el.length) {
+        const text = el.text().trim();
+        if (text) {
+          summary = text;
+          break;
+        }
+      }
+    }
 
     if (title && url) {
       results.push({ title, summary, url });
@@ -153,12 +172,15 @@ export async function search(query: string): Promise<SearchResult[]> {
   });
 
   if (results.length === 0) {
-    throw new Error('No search results found. The page may be blocked or the DOM has changed.');
+    throw new Error('No search results found. Perhaps the page structure changed or the request was blocked.');
   }
 
   return results;
 }
 
+/**
+ * Fetches a URL and returns clean, human‑readable text.
+ */
 export async function fetchPageContent(url: string): Promise<string> {
   const html = await fetchText(url);
   return extractTextFromHtml(html);
@@ -193,7 +215,7 @@ async function runCli(): Promise<void> {
         for (let i = 0; i < results.length; i++) {
           const r = results[i];
           console.log(`[${i + 1}] ${r.title}`);
-          console.log(`    ${r.summary}`);
+          if (r.summary) console.log(`    ${r.summary}`);
           console.log(`    ${r.url}\n`);
         }
       }
