@@ -10,6 +10,7 @@ A zero‑dependency, typed search utility that uses Bing (cn.bing.com) to find r
 - **Single‑file** – All logic lives in one self‑contained file: `websearch.ts`.
 - **CLI interface** – Run directly from the command line with argument parsing and `--help`.
 - **JSON output** – Use `--json` flag for machine‑readable results.
+- **Skill ready** – Includes an Anthropic‑style skill definition (`skill.md`) for use with AI agents like pi agent.
 
 ## Requirements
 
@@ -25,6 +26,8 @@ npm install
 ```
 
 This installs `cheerio` as a production dependency, plus TypeScript, `tsx`, and Vitest as dev dependencies.
+
+---
 
 ## Usage – Programmatic API
 
@@ -61,6 +64,8 @@ All non‑content elements (`script`, `style`, `noscript`, `iframe`, `svg`, `hea
 
 - **Throws** on HTTP errors (status ≥ 400) or invalid URLs.
 
+---
+
 ## Usage – CLI
 
 After installing dependencies, you can run the script directly with `tsx`:
@@ -92,6 +97,37 @@ Options:
 
 `--json` prints results as formatted JSON instead of human‑readable text.
 
+---
+
+## Usage as an AI Agent Skill
+
+This project includes a `skill.md` file following the Anthropic skill specification with YAML frontmatter. It defines two tools: `websearch` and `websearch_fetch`, which can be used by AI agents (e.g., pi agent, Claude, or any tool‑use compatible system).
+
+### File Structure for the Skill
+
+```
+skills/
+└── websearch/
+    ├── skill.md          # Skill definition (YAML frontmatter + Markdown)
+    └── websearch.ts      # The script (same file as in this repo)
+```
+
+### How to Use the Skill with an Agent
+
+1. Place the `websearch.ts` file and `skill.md` inside a `skills/websearch/` directory (create the directory structure as shown above).
+2. Make sure the environment has Node.js 20+, `tsx` (global or npx), and `cheerio` installed (`npm install cheerio` in the skill directory or globally).
+3. Configure your agent (e.g., pi agent) to load skills from the `skills/` folder. It will automatically parse the YAML frontmatter and register the two tools.
+4. When the agent decides to use `websearch` or `websearch_fetch`, it will replace `{SKILL_DIR}` with the actual absolute path of the `skills/websearch/` directory and execute the command.
+5. The agent receives the JSON output on stdout and can use it to answer the user.
+
+**Example pi agent workflow**:
+- User: “Search for the latest TypeScript features.”
+- Agent: calls `websearch` with `query = "TypeScript latest features 2026"`.
+- The command `npx tsx /path/to/skills/websearch/websearch.ts search "TypeScript latest features 2026" --json` is executed.
+- Agent receives the result array, summarizes the titles and URLs for the user.
+
+---
+
 ## Testing
 
 Tests use **Vitest** with global `fetch` mocking. Run:
@@ -107,18 +143,24 @@ Coverage includes:
 - Text extraction and whitespace normalization
 - CLI argument parsing (`parseArgs`) edge cases
 
+---
+
 ## How It Works
 
 1. **Search**: sends a `GET` request to `https://cn.bing.com/search?q=...` with a realistic `User‑Agent`, parses the HTML using `cheerio`, and extracts titles, summaries, and (resolved) URLs from known result containers (`li.b_algo`).
 2. **Page Fetch**: downloads a page, loads it into `cheerio`, removes all non‑content tags, and returns the cleaned `body` text.
 3. **CLI**: parses `process.argv` to support `search`, `fetch`, and `--help` commands. All errors are written to stderr and the process exits with code 1.
 
+---
+
 ## Limitations & Caveats
 
-- **Anti‑scraping**: Frequent requests may still trigger CAPTCHAs or blocks. The script uses a common `User‑Agent` header but does not include proxy rotation, request delays, or cookie handling. For production use, consider adding those measures.
+- **Anti‑scraping**: Frequent requests may trigger CAPTCHAs or blocks. The script uses a common `User‑Agent` header but does not include proxy rotation, request delays, or cookie handling. For production use, consider adding those measures.
 - **DOM fragility**: The CSS selectors used (`li.b_algo`, `h2 a`, etc.) are based on the current Bing page structure. If Bing changes its HTML, parsing may break.
 - **Content quality**: `fetchPageContent` extracts all body text, including navigation, footers, and other boilerplate. For higher‑quality content extraction, integrate `@mozilla/readability`.
 - **Runtime dependencies**: only `cheerio`. `tsx` is used for direct TypeScript execution during development.
+
+---
 
 ## License
 
