@@ -1,7 +1,7 @@
 {
   "name": "websearch",
   "version": "1.0.0",
-  "description": "A zero-dependency, typed search utility that uses Baidu to find results and fetches plain, human-readable text from any URL. No API key required.",
+  "description": "A zero-dependency, typed search utility that uses Bing (cn.bing.com) to find results and fetches plain, human-readable text from any URL. No API key required.",
   "type": "module",
   "scripts": {
     "start": "tsx websearch.ts",
@@ -9,7 +9,14 @@
     "test": "vitest run",
     "lint": "tsc --noEmit"
   },
-  "keywords": ["baidu", "search", "scraper", "typescript", "cli"],
+  "keywords": [
+    "bing",
+    "search",
+    "scraper",
+    "typescript",
+    "cli",
+    "websearch"
+  ],
   "license": "MIT",
   "dependencies": {
     "cheerio": "^1.0.0"

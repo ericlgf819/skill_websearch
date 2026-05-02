@@ -1,7 +1,5 @@
 #!/usr/bin/env -S npx tsx
 import * as cheerio from 'cheerio';
-import type { Element } from 'domhandler';
-import type { CheerioAPI } from 'cheerio';
 import { fileURLToPath } from 'url';
 
 // ---------------------------------------------------------------------------
